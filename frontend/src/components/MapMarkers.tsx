@@ -1,6 +1,6 @@
-import L from "leaflet";
-import { Marker, Popup } from "react-leaflet";
-import { makeIcon } from "./mapIcons";
+import { useState } from "react";
+import { Marker, Popup } from "react-map-gl/maplibre";
+import { shopPinUrl } from "./mapIcons";
 import type { Shop } from "./types";
 
 interface MapMarkersProps {
@@ -18,42 +18,56 @@ export function MapMarkers({
     isAuthenticated = true,
     onSelect,
 }: MapMarkersProps) {
+    const [popupId, setPopupId] = useState<number | null>(null);
+    const popupShop = isAuthenticated ? shops.find((s) => s.id === popupId) : undefined;
+
     return (
         <>
             {shops.map((shop) => {
-                const isSelected = selected === shop.id;
-                const isPinned = pinnedId === shop.id;
+                const active = selected === shop.id || pinnedId === shop.id;
                 return (
                     <Marker
                         key={shop.id}
-                        position={[shop.lat, shop.lng]}
-                        icon={makeIcon(isSelected || isPinned)}
-                        eventHandlers={{
-                            click: (e) => {
-                                if (!isAuthenticated) {
-                                    L.DomEvent.stopPropagation(e);
-                                }
-                                onSelect(shop.id);
-                            },
+                        longitude={shop.lng}
+                        latitude={shop.lat}
+                        anchor="bottom"
+                        offset={[0, 2]}
+                        style={{ cursor: "pointer" }}
+                        onClick={(e) => {
+                            e.originalEvent.stopPropagation();
+                            onSelect(shop.id);
+                            if (isAuthenticated) setPopupId(shop.id);
                         }}
                     >
-                        {isAuthenticated && (
-                            <Popup>
-                                <div className="text-xs">
-                                    <strong className="text-[#161A23]">{shop.name}</strong>
-                                    {isPinned && (
-                                        <span className="ml-1.5 rounded bg-[#E2542D] px-1 py-0.5 text-[10px] font-semibold text-white">
-                                            Pinned
-                                        </span>
-                                    )}
-                                    <br />
-                                    <span className="text-[11px] text-[#5B6472]">{shop.brand}</span>
-                                </div>
-                            </Popup>
-                        )}
+                        <div className="ss-pin-bounce">
+                            <img src={shopPinUrl(active)} width={38} height={52} alt={shop.name} style={{ display: "block" }} />
+                        </div>
                     </Marker>
                 );
             })}
+
+            {popupShop && (
+                <Popup
+                    key={popupShop.id}
+                    longitude={popupShop.lng}
+                    latitude={popupShop.lat}
+                    anchor="bottom"
+                    offset={54}
+                    maxWidth="280px"
+                    focusAfterOpen={false}
+                    onClose={() => setPopupId(null)}
+                >
+                    <div style={{ fontFamily: "var(--ss-font)", wordSpacing: "normal", minWidth: "120px" }}>
+                        <strong className="block text-sm font-semibold text-[#111827]">{popupShop.name}</strong>
+                        {pinnedId === popupShop.id && (
+                            <span className="mt-1 inline-flex items-center rounded-full bg-[#E2542D] px-2 py-0.5 text-[10px] font-semibold text-white">
+                                Pinned
+                            </span>
+                        )}
+                        <span className="mt-0.5 block text-[11px] text-[#5B6472]">{popupShop.brand}</span>
+                    </div>
+                </Popup>
+            )}
         </>
     );
 }

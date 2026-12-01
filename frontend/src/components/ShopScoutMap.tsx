@@ -1,28 +1,25 @@
-import "leaflet/dist/leaflet.css";
-import L from "leaflet";
-import { MapContainer, TileLayer, Marker, Polyline, Popup, Circle, Tooltip } from "react-leaflet";
+import "maplibre-gl/dist/maplibre-gl.css";
+import MapGL, { Marker, Popup, Source, Layer, type MapRef } from "react-map-gl/maplibre";
 import { useState, useEffect, useRef, useMemo } from "react";
 import { Search, X, Footprints, LogOut, ChevronRight, MapPin } from "lucide-react";
 
 import type { LatLng } from "./types";
 import { SHOPS, CEBU_CENTER } from "./data";
 import { MapMarkers } from "./MapMarkers";
-import { FitBounds, LocateControl, FlyToLocation } from "./MapHelpers";
+import { FitBounds, LocateControl, FlyToLocation, MapThemeControl, MapViewControl } from "./MapHelpers";
+import { circlePolygon } from "./mapGeometry";
+import { useMapStyle } from "./mapStyle";
 import { useDeviceLocation } from "./useDeviceLocation";
 import { LocationSearchModal } from "./LocationSearchModal";
 import { AuthPanel } from "./login";
 import { ShopCard } from "./ShopCard";
-import { getRoutes, type RoutesByMode, type TravelMode } from "./routing";
+import { formatDistance, formatDuration, type RouteOption, type RoutePreference, type TravelMode } from "./routingService";
+import { useRoutes } from "./useRoutes";
 import { useAuth } from "../context/AuthContext";
+import { reverseGeocode } from "../lib/geocoding";
 
-const USER_LOCATION_ICON = L.divIcon({
-    className: "user-location-marker",
-    html: `<div style="position:relative;width:24px;height:24px;display:flex;align-items:center;justify-content:center;"><div style="position:absolute;width:24px;height:24px;border-radius:50%;background:rgba(66,133,244,0.3);animation:pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;"></div><div style="width:14px;height:14px;border-radius:50%;background:#4285F4;border:2.5px solid white;box-shadow:0 0 4px rgba(0,0,0,0.4);position:relative;"></div></div>`,
-    iconSize: [24, 24],
-    iconAnchor: [12, 12],
-});
-
-const CARTO_KEY = import.meta.env.VITE_CARTO_API_KEY || "cb1_5f0o_1_01a12d9e30619fa7cf2505ac";
+const MAP_PITCH_3D = 50;
+const MAP_BEARING_3D = -17;
 
 interface ShopScoutMapProps {
     onSelectView?: (view: "customer" | "owner") => void;
@@ -64,10 +61,57 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
             return null;
         }
     });
-    const [routeState, setRouteState] = useState<{ key: string; routes: RoutesByMode } | null>(null);
+    const [routePreference, setRoutePreference] = useState<RoutePreference>("fastest");
+    const [routeChoice, setRouteChoice] = useState<{ key: string; index: number } | null>(null);
+    const [straightLineKey, setStraightLineKey] = useState<string | null>(null);
     const [pendingShopId, setPendingShopId] = useState<number | null>(null);
     const [fitKey, setFitKey] = useState(0);
+    const [mapDark, setMapDark] = useState(() => {
+        try {
+            return localStorage.getItem("shopscout_map_theme") === "dark";
+        } catch {
+            return false;
+        }
+    });
+    const [map3D, setMap3D] = useState(() => {
+        try {
+            return localStorage.getItem("shopscout_map_3d") !== "off";
+        } catch {
+            return true;
+        }
+    });
+    const [userPopupOpen, setUserPopupOpen] = useState(false);
+    const [hoveringAltRoute, setHoveringAltRoute] = useState(false);
+    const mapRef = useRef<MapRef>(null);
+    const mapStyle = useMapStyle(mapDark ? "dark" : "light", map3D);
     const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    function toggleMap3D() {
+        const next = !map3D;
+        setMap3D(next);
+        try {
+            localStorage.setItem("shopscout_map_3d", next ? "on" : "off");
+        } catch {
+            void 0;
+        }
+        mapRef.current?.easeTo({
+            pitch: next ? MAP_PITCH_3D : 0,
+            bearing: next ? MAP_BEARING_3D : 0,
+            duration: 800,
+        });
+    }
+
+    function toggleMapTheme() {
+        setMapDark((prev) => {
+            const next = !prev;
+            try {
+                localStorage.setItem("shopscout_map_theme", next ? "dark" : "light");
+            } catch {
+                void 0;
+            }
+            return next;
+        });
+    }
 
     useEffect(() => {
         const timer = setTimeout(() => {
@@ -99,24 +143,35 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
         return [...filtered, pinnedShop];
     }, [filtered, pinnedShop]);
 
-    const routeKey = targetShop && userPos
-        ? `${targetShop.id}|${userPos[0]},${userPos[1]}`
-        : null;
+    const targetPos = useMemo<LatLng | null>(
+        () => (targetShop ? [targetShop.lat, targetShop.lng] : null),
+        [targetShop],
+    );
+    const { routes, retry: retryRoutes, routeKey } = useRoutes(
+        targetPos ? userPos : null,
+        accuracy,
+        targetPos,
+        routePreference,
+    );
+    const modeState = routes?.[travelMode] ?? null;
+    const routeOptions: RouteOption[] = modeState?.status === "ready"
+        ? [modeState.route, ...modeState.route.alternatives]
+        : [];
+    const choiceKey = `${routeKey}|${travelMode}`;
+    const chosenIndex = routeChoice?.key === choiceKey && routeChoice.index < routeOptions.length ? routeChoice.index : 0;
+    const activeRoute: RouteOption | null = routeOptions[chosenIndex] ?? null;
+    const otherRoutes = routeOptions
+        .map((route, index) => ({ route, index }))
+        .filter(({ index }) => index !== chosenIndex);
+    const showStraightLine = straightLineKey !== null && straightLineKey === routeKey;
+    const isDesktop = typeof window !== "undefined" && window.matchMedia("(min-width: 768px)").matches;
+    const routePadding = isDesktop
+        ? { top: 110, bottom: 60, left: 60, right: 380 }
+        : { top: 110, bottom: 380, left: 30, right: 30 };
 
-    useEffect(() => {
-        if (!routeKey || !targetShop || !userPos) return;
-        const controller = new AbortController();
-        getRoutes(userPos, [targetShop.lat, targetShop.lng], controller.signal)
-            .then((routes) => setRouteState({ key: routeKey, routes }))
-            .catch((err) => {
-                if (err?.name !== "AbortError") console.warn("Route error:", err);
-            });
-        return () => controller.abort();
-    }, [routeKey, targetShop, userPos]);
-
-    const routes = routeState && routeState.key === routeKey ? routeState.routes : null;
-    const routeLoading = routeKey !== null && routes === null;
-    const activeRoute = routes ? routes[travelMode] : null;
+    function chooseRoute(index: number) {
+        setRouteChoice({ key: choiceKey, index });
+    }
 
     function flashToast(msg: string, durationMs = 2800) {
         setToast(msg);
@@ -143,6 +198,19 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
             saveUserPos(pos, "");
             setAccuracy(acc);
             setFlyTarget(pos);
+            
+            reverseGeocode(lat, lng).then(name => {
+                if (name && name !== "Unknown") {
+                    setLocationName(name);
+                    try {
+                        localStorage.setItem("shopscout_location_name", name);
+                    } catch {
+                        void 0;
+                    }
+                }
+            }).catch(err => {
+                console.warn("Reverse geocoding failed:", err);
+            });
         },
         onDone: (best) => {
             if (best > 500) {
@@ -238,29 +306,47 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
     }
 
     return (
-        <div className="relative h-screen w-full overflow-hidden font-sans">
+        <div className={`relative h-screen w-full overflow-hidden${mapDark ? " ss-map-dark" : ""}`} style={{ fontFamily: "var(--ss-font)" }}>
             <div
-                style={{ zIndex: 2000 }}
-                className="absolute left-0 right-0 top-0 flex items-center gap-3 p-3 md:p-4"
+                style={{
+                    zIndex: 2000,
+                    position: "absolute",
+                    left: "12px",
+                    right: "12px",
+                    top: "12px",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    gap: "8px",
+                    background: "rgba(255,255,255,0.88)",
+                    backdropFilter: "blur(16px)",
+                    WebkitBackdropFilter: "blur(16px)",
+                    border: "1px solid rgba(228,231,236,0.9)",
+                    borderRadius: "20px",
+                    padding: "10px 14px",
+                    boxShadow: "0 1px 2px rgba(0,0,0,.06), 0 8px 24px rgba(0,0,0,.10)",
+                }}
             >
-                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#161A23] shadow-md">
-                    <Footprints size={19} className="text-white" />
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#111827] shadow-sm" style={{ boxShadow: "var(--ss-shadow-sm)" }}>
+                    <Footprints size={18} className="text-white" />
                 </div>
 
                 <button
                     type="button"
                     onClick={() => setLocationModalOpen(true)}
                     title="Search address, neighborhood or city"
-                    className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-[#E4E7EC] bg-white px-3 shadow-sm hover:bg-[#F7F8FA] transition-colors"
+                    aria-label="Set your location"
+                    className="flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-[#E4E7EC] bg-white px-3 transition-colors duration-150 hover:border-[#E2542D] hover:bg-[#FFF4F0] active:scale-95 focus-visible:ring-2 focus-visible:ring-[#E2542D]"
+                    style={{ boxShadow: "var(--ss-shadow-sm)" }}
                 >
-                    <MapPin size={17} className="text-[#E2542D] shrink-0" />
-                    <span className="text-xs font-medium text-[#161A23] max-w-[100px] sm:max-w-[150px] truncate">
+                    <MapPin size={15} className="text-[#E2542D] shrink-0" strokeWidth={2.5} />
+                    <span className="text-xs font-medium text-[#111827] max-w-[100px] sm:max-w-[150px] truncate" style={{ wordSpacing: "normal", letterSpacing: "normal" }}>
                         {locationName || "Set Location"}
                     </span>
                 </button>
 
-                <div className="relative flex-1">
-                    <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#9CA3AF]" size={17} />
+                <div className="relative min-w-0 flex-1 w-full md:w-auto" style={{ minWidth: "120px", order: 10 }}>
+                    <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#9CA3AF]" size={16} strokeWidth={2} />
                     <input
                         value={query}
                         onChange={(e) => {
@@ -268,14 +354,16 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
                             setSelected(null);
                         }}
                         placeholder="Search shoes, brands, or stores nearby"
-                        className="h-11 w-full rounded-xl border border-[#E4E7EC] bg-white pl-10 pr-4 text-sm text-[#161A23] shadow-sm placeholder:text-[#9CA3AF] focus:border-transparent focus:outline-none focus:ring-2 focus:ring-[#E2542D]"
+                        style={{ wordSpacing: "normal", letterSpacing: "normal", height: "40px" }}
+                        className="w-full rounded-xl border border-[#E4E7EC] bg-white pl-10 pr-9 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-150 focus:border-[#E2542D] focus:outline-none focus:ring-2 focus:ring-[#E2542D]/20 focus:bg-white"
                     />
                     {query && (
                         <button
                             onClick={() => { setQuery(""); setSelected(null); }}
-                            className="absolute right-3 top-1/2 -translate-y-1/2 text-[#9CA3AF] hover:text-[#5B6472]"
+                            aria-label="Clear search"
+                            className="absolute right-3 top-1/2 -translate-y-1/2 flex h-5 w-5 items-center justify-center rounded-full bg-[#E4E7EC] text-[#5B6472] hover:bg-[#D7DCE3] transition-colors duration-150"
                         >
-                            <X size={15} />
+                            <X size={11} strokeWidth={2.5} />
                         </button>
                     )}
                 </div>
@@ -283,19 +371,20 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
                 {user || isGuest ? (
                     <button
                         onClick={() => isGuest ? setPanelOpen(true) : logout()}
-                        className="flex h-11 shrink-0 items-center gap-2 rounded-xl border border-[#E4E7EC] bg-white px-3 shadow-sm hover:bg-[#F7F8FA]"
+                        className="flex h-10 shrink-0 items-center gap-2 rounded-xl border border-[#E4E7EC] bg-white px-3 transition-colors duration-150 hover:bg-[#F7F8FA] active:scale-95 focus-visible:ring-2 focus-visible:ring-[#E2542D]"
+                        style={{ boxShadow: "var(--ss-shadow-sm)" }}
                     >
                         {isGuest ? (
                             <>
-                                <span className="rounded border border-dashed border-[#D7DCE3] px-1.5 py-0.5 text-[10px] font-medium text-[#5B6472]">GUEST</span>
-                                <ChevronRight size={14} className="text-[#9CA3AF]" />
+                                <span className="rounded-full border border-[#D7DCE3] px-2 py-0.5 text-[10px] font-semibold text-[#5B6472] tracking-wide" style={{ wordSpacing: "normal", letterSpacing: "0.04em" }}>GUEST</span>
+                                <ChevronRight size={13} className="text-[#9CA3AF]" />
                             </>
                         ) : (
                             <>
-                                <div className="flex h-6 w-6 items-center justify-center rounded-full bg-[#EAF6F3] text-[11px] font-medium text-[#158F76]">
+                                <div className="flex h-6 w-6 items-center justify-center rounded-full bg-[#EAF6F3] text-[11px] font-semibold text-[#158F76]">
                                     {user?.fullName ? user.fullName.split(" ").map((n: string) => n[0]).join("") : "JD"}
                                 </div>
-                                <LogOut size={14} className="text-[#9CA3AF]" />
+                                <LogOut size={13} className="text-[#9CA3AF]" />
                             </>
                         )}
                     </button>
@@ -305,7 +394,8 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
                         onClick={() => {
                             setPanelOpen(true);
                         }}
-                        className="relative h-11 shrink-0 rounded-xl bg-[#161A23] px-4 text-sm font-medium text-white shadow-sm hover:bg-black"
+                        className="h-10 shrink-0 rounded-xl bg-[#111827] px-4 text-sm font-semibold text-white transition-all duration-150 hover:bg-black active:scale-95 focus-visible:ring-2 focus-visible:ring-[#E2542D] focus-visible:ring-offset-2"
+                        style={{ wordSpacing: "normal", letterSpacing: "normal", boxShadow: "var(--ss-shadow-sm)" }}
                     >
                         Log in
                     </button>
@@ -314,148 +404,243 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
 
             {!userPos && (
                 <div
-                    style={{ zIndex: 1000 }}
-                    className="absolute top-20 left-1/2 -translate-x-1/2 flex items-center gap-2 rounded-xl border border-[#E4E7EC] bg-white/95 px-4 py-2 shadow-lg backdrop-blur-sm"
+                    style={{ zIndex: 1000, boxShadow: "var(--ss-shadow-lg)" }}
+                    className="absolute top-24 left-1/2 -translate-x-1/2 flex items-center gap-2 rounded-2xl border border-[#E4E7EC] bg-white/95 px-4 py-2.5 backdrop-blur-sm"
                 >
-                    <span className="h-2 w-2 rounded-full bg-[#E2542D] animate-ping" />
-                    <span className="text-xs text-[#5B6472]">Allow location or search your place:</span>
+                    <span className="h-2 w-2 rounded-full bg-[#E2542D] animate-ping shrink-0" />
+                    <span className="text-xs text-[#5B6472]" style={{ wordSpacing: "normal" }}>Allow location or search your place:</span>
                     <button
                         type="button"
                         onClick={requestDeviceLocation}
-                        className="rounded-lg bg-[#E2542D] px-2.5 py-1 text-xs font-semibold text-white shadow-sm hover:bg-[#d04622] active:scale-95 transition-all"
+                        className="rounded-xl bg-[#E2542D] px-3 py-1.5 text-xs font-semibold text-white transition-all duration-150 hover:bg-[#cc3e1b] active:scale-95"
+                        style={{ boxShadow: "var(--ss-shadow-sm)" }}
                     >
                         Allow Location
                     </button>
                     <button
                         type="button"
                         onClick={() => setLocationModalOpen(true)}
-                        className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-semibold text-gray-700 shadow-sm hover:bg-gray-50 active:scale-95 transition-all"
+                        className="rounded-xl border border-[#E4E7EC] bg-white px-3 py-1.5 text-xs font-semibold text-[#111827] transition-all duration-150 hover:bg-[#F7F8FA] active:scale-95"
+                        style={{ boxShadow: "var(--ss-shadow-sm)" }}
                     >
                         Search Address
                     </button>
                 </div>
             )}
 
-            <MapContainer
-                center={userPos ?? CEBU_CENTER}
-                zoom={15}
-                className="h-full w-full"
-                zoomControl={false}
-            >
-                <TileLayer
-                    attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
-                    url={CARTO_KEY
-                        ? `https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png?key=${CARTO_KEY}`
-                        : "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"}
-                    subdomains="abcd"
+            {mapStyle ? (
+                <MapGL
+                    ref={mapRef}
+                    initialViewState={{
+                        longitude: (userPos ?? CEBU_CENTER)[1],
+                        latitude: (userPos ?? CEBU_CENTER)[0],
+                        zoom: 15,
+                        pitch: map3D ? MAP_PITCH_3D : 0,
+                        bearing: map3D ? MAP_BEARING_3D : 0,
+                    }}
+                    mapStyle={mapStyle}
+                    minZoom={4}
                     maxZoom={20}
-                />
+                    maxPitch={60}
+                    dragRotate={map3D}
+                    touchPitch={map3D}
+                    style={{ width: "100%", height: "100%" }}
+                    styleDiffing
+                    interactiveLayerIds={otherRoutes.length ? ["ss-route-alts-hit"] : undefined}
+                    cursor={hoveringAltRoute ? "pointer" : undefined}
+                    onMouseEnter={() => setHoveringAltRoute(true)}
+                    onMouseLeave={() => setHoveringAltRoute(false)}
+                    onClick={(e) => {
+                        const index = e.features?.[0]?.properties?.index;
+                        if (typeof index === "number") chooseRoute(index);
+                    }}
+                >
+                    <FlyToLocation target={flyTarget} />
 
-                <FlyToLocation target={flyTarget} />
+                    {userPos && accuracy && (
+                        <Source id="ss-accuracy" type="geojson" data={circlePolygon(userPos, accuracy)}>
+                            <Layer id="ss-accuracy-fill" type="fill" paint={{ "fill-color": "#4285F4", "fill-opacity": 0.12 }} />
+                            <Layer id="ss-accuracy-line" type="line" paint={{ "line-color": "#4285F4", "line-width": 1.5, "line-opacity": 0.35 }} />
+                        </Source>
+                    )}
 
-                <MapMarkers
-                    shops={shopsToDisplay}
-                    selected={selected}
-                    pinnedId={pinnedShopId}
-                    isAuthenticated={isAuthenticated}
-                    onSelect={handleSelectShop}
-                />
-
-                {activeRoute && userPos && targetShop && (
-                    <>
-                        <Polyline
-                            positions={activeRoute.path}
-                            pathOptions={{ color: "#FFFFFF", weight: 8, opacity: 0.9 }}
-                        />
-                        <Polyline
-                            positions={activeRoute.path}
-                            pathOptions={{
-                                color: travelMode === "walk" ? "#158F76" : travelMode === "bike" ? "#2563EB" : "#E2542D",
-                                weight: 5,
-                                opacity: 0.95,
-                                dashArray: activeRoute.estimated || travelMode === "walk" ? "8, 8" : undefined,
-                            }}
-                        />
-                        {!activeRoute.estimated && (
-                            <>
-                                <Polyline
-                                    positions={[userPos, activeRoute.path[0]]}
-                                    pathOptions={{ color: "#5B6472", weight: 3, opacity: 0.7, dashArray: "2, 6" }}
-                                />
-                                <Polyline
-                                    positions={[activeRoute.path[activeRoute.path.length - 1], [targetShop.lat, targetShop.lng]]}
-                                    pathOptions={{ color: "#5B6472", weight: 3, opacity: 0.7, dashArray: "2, 6" }}
-                                />
-                            </>
-                        )}
-                        <FitBounds key={`${routeKey}|${fitKey}`} points={activeRoute.path} />
-                    </>
-                )}
-
-                {userPos && accuracy && (
-                    <Circle
-                        center={userPos}
-                        radius={accuracy}
-                        pathOptions={{
-                            color: "#4285F4",
-                            fillColor: "#4285F4",
-                            fillOpacity: 0.12,
-                            weight: 1.5,
-                            opacity: 0.35,
-                        }}
-                    />
-                )}
-
-                {userPos && (
-                    <Marker
-                        position={userPos}
-                        icon={USER_LOCATION_ICON}
-                    >
-                        {!locationName && (
-                            <Tooltip permanent interactive direction="top" offset={[0, -14]}>
-                                <button
-                                    type="button"
-                                    onClick={() => setLocationModalOpen(true)}
-                                    className="flex items-center gap-1 text-[11px] font-medium text-[#161A23]"
+                    {activeRoute && userPos && targetShop && (
+                        <>
+                            {otherRoutes.length > 0 && (
+                                <Source
+                                    id="ss-route-alts"
+                                    type="geojson"
+                                    data={{
+                                        type: "FeatureCollection",
+                                        features: otherRoutes.map(({ route, index }) => ({
+                                            type: "Feature",
+                                            properties: { index },
+                                            geometry: { type: "LineString", coordinates: route.geometry.map(([lat, lng]) => [lng, lat]) },
+                                        })),
+                                    }}
                                 >
-                                    <Search size={11} className="text-[#E2542D]" />
-                                    Not here? <span className="text-[#E2542D] underline">Search your location</span>
-                                </button>
-                            </Tooltip>
-                        )}
-                        <Popup>
-                            <div className="text-xs">
-                                <span className="font-semibold text-[#161A23]">
+                                    <Layer
+                                        id="ss-route-alts-line"
+                                        type="line"
+                                        layout={{ "line-cap": "round", "line-join": "round" }}
+                                        paint={{ "line-color": "#8A919C", "line-width": 3.5, "line-opacity": 0.85 }}
+                                    />
+                                    <Layer
+                                        id="ss-route-alts-hit"
+                                        type="line"
+                                        paint={{ "line-color": "#000000", "line-width": 18, "line-opacity": 0 }}
+                                    />
+                                </Source>
+                            )}
+                            <Source
+                                id="ss-route"
+                                type="geojson"
+                                data={{
+                                    type: "Feature",
+                                    properties: {},
+                                    geometry: { type: "LineString", coordinates: activeRoute.geometry.map(([lat, lng]) => [lng, lat]) },
+                                }}
+                            >
+                                <Layer
+                                    id="ss-route-casing"
+                                    type="line"
+                                    layout={{ "line-cap": "round", "line-join": "round" }}
+                                    paint={{ "line-color": "#FFFFFF", "line-width": 9 }}
+                                />
+                                <Layer
+                                    id="ss-route-line"
+                                    type="line"
+                                    layout={{ "line-cap": "round", "line-join": "round" }}
+                                    paint={{ "line-color": "#F97316", "line-width": 6 }}
+                                />
+                            </Source>
+                            <Source
+                                id="ss-route-connectors"
+                                type="geojson"
+                                data={{
+                                    type: "Feature",
+                                    properties: {},
+                                    geometry: {
+                                        type: "MultiLineString",
+                                        coordinates: [
+                                            [[userPos[1], userPos[0]], [activeRoute.geometry[0][1], activeRoute.geometry[0][0]]],
+                                            [
+                                                [activeRoute.geometry[activeRoute.geometry.length - 1][1], activeRoute.geometry[activeRoute.geometry.length - 1][0]],
+                                                [targetShop.lng, targetShop.lat],
+                                            ],
+                                        ],
+                                    },
+                                }}
+                            >
+                                <Layer
+                                    id="ss-route-connectors-line"
+                                    type="line"
+                                    paint={{ "line-color": "#5B6472", "line-width": 3, "line-opacity": 0.7, "line-dasharray": [0.7, 2] }}
+                                />
+                            </Source>
+                            <FitBounds key={`${routeKey}|${travelMode}|${fitKey}`} points={activeRoute.geometry} padding={routePadding} />
+                        </>
+                    )}
+
+                    <MapMarkers
+                        shops={shopsToDisplay}
+                        selected={selected}
+                        pinnedId={pinnedShopId}
+                        isAuthenticated={isAuthenticated}
+                        onSelect={handleSelectShop}
+                    />
+
+                    {userPos && (
+                        <Marker
+                            longitude={userPos[1]}
+                            latitude={userPos[0]}
+                            anchor="center"
+                            style={{ cursor: "pointer" }}
+                            onClick={(e) => {
+                                e.originalEvent.stopPropagation();
+                                setUserPopupOpen(true);
+                            }}
+                        >
+                            <div style={{ position: "relative", width: 36, height: 36, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                                <div className="ss-location-pulse" style={{ position: "absolute", width: 36, height: 36, borderRadius: "50%", background: "rgba(66,133,244,0.25)" }} />
+                                <div style={{ position: "absolute", width: 22, height: 22, borderRadius: "50%", background: "rgba(66,133,244,0.15)" }} />
+                                <div style={{ position: "relative", width: 14, height: 14, borderRadius: "50%", background: "#4285F4", border: "2.5px solid white", boxShadow: "0 0 0 2px rgba(66,133,244,0.3),0 2px 6px rgba(0,0,0,0.3)" }} />
+                            </div>
+                        </Marker>
+                    )}
+
+                    {userPos && !locationName && !userPopupOpen && (
+                        <Popup
+                            longitude={userPos[1]}
+                            latitude={userPos[0]}
+                            anchor="bottom"
+                            offset={18}
+                            closeButton={false}
+                            closeOnClick={false}
+                            focusAfterOpen={false}
+                            className="ss-map-tooltip"
+                        >
+                            <button
+                                type="button"
+                                onClick={() => setLocationModalOpen(true)}
+                                className="flex items-center gap-1 text-[11px] font-medium text-[#161A23]"
+                            >
+                                <Search size={11} className="text-[#E2542D]" />
+                                Not here? <span className="text-[#E2542D] underline">Search your location</span>
+                            </button>
+                        </Popup>
+                    )}
+
+                    {userPos && userPopupOpen && (
+                        <Popup
+                            longitude={userPos[1]}
+                            latitude={userPos[0]}
+                            anchor="bottom"
+                            offset={20}
+                            maxWidth="280px"
+                    focusAfterOpen={false}
+                            onClose={() => setUserPopupOpen(false)}
+                        >
+                            <div style={{ fontFamily: "var(--ss-font)", wordSpacing: "normal" }}>
+                                <span className="font-semibold text-[#111827] text-sm block">
                                     {locationName ? `Your Location (${locationName})` : "Your Current Location"}
                                 </span>
                                 {accuracy && (
-                                    <p className="text-[10px] text-gray-500 mt-0.5">
-                                        Accurate within ±{accuracy >= 1000 ? `${(accuracy / 1000).toFixed(1)} km` : `${Math.round(accuracy)} m`}
-                                    </p>
+                                    <span className="inline-flex items-center gap-1 mt-1 rounded-full bg-[#EAF6F3] px-2 py-0.5 text-[11px] font-medium text-[#158F76]">
+                                        ±{accuracy >= 1000 ? `${(accuracy / 1000).toFixed(1)} km` : `${Math.round(accuracy)} m`}
+                                    </span>
                                 )}
-                                <p className="text-[10px] text-gray-500 mt-1.5">Want a more exact spot?</p>
+                                <p className="text-[11px] text-[#5B6472] mt-2 mb-1">Want a more exact spot?</p>
                                 <button
                                     type="button"
                                     onClick={() => setLocationModalOpen(true)}
-                                    className="mt-1 flex w-full items-center justify-center gap-1 rounded-md bg-[#E2542D] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#d04622]"
+                                    className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#E2542D] px-3 py-2 text-[12px] font-semibold text-white transition-colors duration-150 hover:bg-[#cc3e1b]"
                                 >
-                                    <Search size={11} /> Search a specific location
+                                    <Search size={12} /> Search a specific location
                                 </button>
                             </div>
                         </Popup>
-                    </Marker>
-                )}
+                    )}
+                </MapGL>
+            ) : (
+                <div className="h-full w-full" style={{ background: mapDark ? "#2e2e2e" : "#fbf8f3" }} />
+            )}
 
-                <LocateControl onLocate={requestDeviceLocation} />
-            </MapContainer>
+            <LocateControl onLocate={requestDeviceLocation} />
+            <MapThemeControl dark={mapDark} onToggle={toggleMapTheme} />
+            <MapViewControl is3D={map3D} dark={mapDark} onToggle={toggleMap3D} />
 
             {!hasQuery && (
                 <div
                     style={{ zIndex: 999 }}
                     className="pointer-events-none absolute inset-x-0 bottom-0 flex items-end justify-center pb-10"
                 >
-                    <div className="rounded-xl border border-[#E4E7EC] bg-white/90 px-5 py-3 shadow-md backdrop-blur-sm">
-                        <p className="text-center text-sm text-[#5B6472]">
+                    <div
+                        className="flex items-center gap-2 rounded-full border border-[#E4E7EC] bg-white/92 px-5 py-2.5 backdrop-blur-sm"
+                        style={{ boxShadow: "var(--ss-shadow-md)" }}
+                    >
+                        <Search size={14} className="text-[#E2542D] shrink-0" strokeWidth={2.5} />
+                        <p className="text-sm font-medium text-[#5B6472]" style={{ wordSpacing: "normal" }}>
                             Search a shoe, brand, or store to see nearby shops
                         </p>
                     </div>
@@ -464,8 +649,8 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
 
             {toast && (
                 <div
-                    style={{ zIndex: 1050 }}
-                    className="absolute left-1/2 top-16 w-max max-w-[90vw] -translate-x-1/2 rounded-lg bg-[#161A23] px-4 py-2 text-center text-xs text-white shadow-lg"
+                    style={{ zIndex: 1050, boxShadow: "var(--ss-shadow-lg)", wordSpacing: "normal" }}
+                    className="absolute left-1/2 top-20 w-max max-w-[90vw] -translate-x-1/2 rounded-2xl bg-[#111827] px-5 py-2.5 text-center text-xs font-medium text-white"
                 >
                     {toast}
                 </div>
@@ -479,7 +664,15 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
                     hasUserPos={userPos !== null}
                     userPos={userPos}
                     routes={routes}
-                    routeLoading={routeLoading}
+                    activeRoute={activeRoute}
+                    routeOptions={routeOptions}
+                    chosenRouteIndex={chosenIndex}
+                    onChooseRoute={chooseRoute}
+                    preference={routePreference}
+                    onPreferenceChange={setRoutePreference}
+                    onRetryRoute={retryRoutes}
+                    showStraightLine={showStraightLine}
+                    onShowStraightLine={() => setStraightLineKey(routeKey)}
                     travelMode={travelMode}
                     isPinned={pinnedShopId === selectedShop.id}
                     onTravelModeChange={setTravelMode}
@@ -492,23 +685,23 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
 
             {pinnedShop && !selectedShop && (
                 <div
-                    style={{ zIndex: 950 }}
-                    className="absolute bottom-4 left-4 right-4 flex items-center justify-between rounded-2xl border border-[#E4E7EC] bg-white p-3.5 shadow-xl md:bottom-6 md:left-auto md:right-6 md:w-80 animate-in fade-in slide-in-from-bottom-2 duration-150"
+                    style={{ zIndex: 950, boxShadow: "var(--ss-shadow-xl)" }}
+                    className="absolute bottom-4 left-4 right-4 flex items-center justify-between rounded-2xl border border-[#E4E7EC] bg-white p-3.5 md:bottom-6 md:left-auto md:right-6 md:w-80 animate-in fade-in slide-in-from-bottom-2 duration-150 ss-card-enter"
                 >
                     <button
                         type="button"
                         onClick={() => handleSelectShop(pinnedShop.id)}
                         className="flex items-center gap-3 text-left flex-1 min-w-0"
                     >
-                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#E2542D] text-white shadow-sm">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#E2542D] text-white" style={{ boxShadow: "var(--ss-shadow-sm)" }}>
                             <MapPin size={18} />
                         </div>
                         <div className="min-w-0">
-                            <p className="text-[10px] font-bold uppercase tracking-wider text-[#E2542D]">Pinned Destination</p>
-                            <p className="truncate text-sm font-semibold text-[#161A23]">{pinnedShop.name}</p>
+                            <p className="text-[10px] font-bold uppercase tracking-wider text-[#E2542D]" style={{ letterSpacing: "0.08em", wordSpacing: "normal" }}>Pinned Destination</p>
+                            <p className="truncate text-sm font-semibold text-[#111827]">{pinnedShop.name}</p>
                             {activeRoute && (
                                 <p className="text-[11px] text-[#5B6472]">
-                                    {activeRoute.distance >= 1000 ? `${(activeRoute.distance / 1000).toFixed(1)} km` : `${Math.round(activeRoute.distance)} m`} away
+                                    {formatDistance(activeRoute.distanceMeters)} away · {formatDuration(activeRoute.durationSeconds)}
                                 </p>
                             )}
                         </div>
@@ -517,7 +710,8 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
                         type="button"
                         onClick={() => handleTogglePin(pinnedShop.id)}
                         title="Unpin destination and clear path"
-                        className="ml-2 rounded-lg p-2 text-[#9CA3AF] hover:bg-[#F7F8FA] hover:text-[#161A23] transition-colors"
+                        aria-label="Unpin destination"
+                        className="ml-2 rounded-xl p-2 text-[#9CA3AF] transition-colors duration-150 hover:bg-[#F7F8FA] hover:text-[#111827] active:scale-90"
                     >
                         <X size={16} />
                     </button>
@@ -555,6 +749,9 @@ export default function ShopScoutMap({ onSelectView }: ShopScoutMapProps = {}) {
                 isOpen={locationModalOpen}
                 onClose={() => setLocationModalOpen(false)}
                 onSelectLocation={handleSelectExactLocation}
+                userLat={userPos?.[0]}
+                userLng={userPos?.[1]}
+                onUseCurrentLocation={requestDeviceLocation}
             />
         </div>
     );
