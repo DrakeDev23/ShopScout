@@ -31,7 +31,7 @@ export function ProductsTab({
         <div>
             <div className="flex items-start justify-between">
                 <div>
-                    <h1 className="text-2xl font-semibold" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+                    <h1 className="text-2xl font-semibold" style={{ fontFamily: "var(--ss-font)" }}>
                         Products
                     </h1>
                     <p className="mt-1.5 text-sm text-[#5B6472]">

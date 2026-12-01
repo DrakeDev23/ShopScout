@@ -30,7 +30,7 @@ export function StatsTab({
         <div>
             <h1
                 className="text-2xl font-semibold"
-                style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                style={{ fontFamily: "var(--ss-font)" }}
             >
                 Search statistics
             </h1>

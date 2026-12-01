@@ -152,7 +152,7 @@ export function AuthPanel({ onClose, onGuest, onAuth }: AuthPanelProps) {
                         <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#161A23]">
                             <Footprints size={15} className="text-white" />
                         </div>
-                        <span className="text-sm font-semibold text-[#161A23]" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+                        <span className="text-sm font-semibold text-[#161A23]" style={{ fontFamily: "var(--ss-font)" }}>
                             ShopScout
                         </span>
                     </div>

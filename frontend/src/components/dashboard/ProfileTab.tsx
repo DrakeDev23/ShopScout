@@ -16,7 +16,7 @@ export function ProfileTab({ draft, setDraft, onSave, saved }: ProfileTabProps) 
 
     return (
         <div className="max-w-xl">
-            <h1 className="text-2xl font-semibold" style={{ fontFamily: "'Space Grotesk', sans-serif" }}>
+            <h1 className="text-2xl font-semibold" style={{ fontFamily: "var(--ss-font)" }}>
                 Store profile
             </h1>
             <p className="mt-1.5 text-sm text-[#5B6472]">

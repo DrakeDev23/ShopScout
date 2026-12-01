@@ -16,7 +16,7 @@ export function StatCard({ icon, label, value, positive }: StatCardProps) {
             </div>
             <p
                 className={`mt-2 text-2xl font-semibold ${positive ? "text-[#1F9254]" : "text-[#161A23]"}`}
-                style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                style={{ fontFamily: "var(--ss-font)" }}
             >
                 {value}
             </p>

@@ -132,7 +132,7 @@ export default function StoreOwnerDashboard({ onLogout }: StoreOwnerDashboardPro
                     </div>
                     <span
                         className="text-sm font-semibold"
-                        style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+                        style={{ fontFamily: "var(--ss-font)" }}
                     >
                         ShopScout
                     </span>

@@ -27,7 +27,7 @@ export function SidebarNav({
         <div>
           <span
             className="text-base font-bold tracking-tight text-[#161A23]"
-            style={{ fontFamily: "'Space Grotesk', sans-serif" }}
+            style={{ fontFamily: "var(--ss-font)" }}
           >
             ShopScout
           </span>
